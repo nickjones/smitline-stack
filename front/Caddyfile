@@ -1,0 +1,71 @@
+# The only listener in the container. TLS ends at HAProxy (LAN) or Cloudflare (internet);
+# both forward plain HTTP here. Smitline's own ports stay on the container's loopback:
+#   8765 control API (never routed)   8766 phone gateway   8767 remote connector
+#   8095 dashboard                    8096 setup page (only while `smitline setup secrets` runs)
+# Anything not listed as public needs a signed-in, allowed Google account (deny by default).
+{
+	admin off
+	auto_https off
+	servers {
+		trusted_proxies static private_ranges
+	}
+}
+
+:{$FRONT_PORT:8080} {
+	# Public: SignalWire/Twilio webhooks and media. Smitline checks each request's
+	# signature against SMITLINE_PUBLIC_URL, and each media stream's one-time call token.
+	@gateway path /twilio/* /healthz
+	handle @gateway {
+		reverse_proxy 127.0.0.1:8766
+	}
+
+	# Public: the remote connector Claude uses (/mcp). It has its own OAuth 2.1 sign-in,
+	# and every agent must be approved with the owner passphrase.
+	@connector path /mcp /oauth/* /.well-known/*
+	handle @connector {
+		reverse_proxy 127.0.0.1:{$SMITLINE_CONNECTOR_PORT:8767}
+	}
+
+	# Google sign-in itself (sign-in start, callback, sign-out).
+	handle /oauth2/* {
+		reverse_proxy 127.0.0.1:4180 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	# Everything else: the dashboard and the setup page, after Google sign-in.
+	handle {
+		route {
+			forward_auth 127.0.0.1:4180 {
+				uri /oauth2/auth
+				header_up X-Real-IP {remote_host}
+				@signed_out status 401
+				handle_response @signed_out {
+					redir * /oauth2/start?rd={path} 302
+				}
+			}
+
+			# The dashboard accepts changes only from its own loopback Origin, which is rewritten
+			# below. That would remove its cross-site protection, so it is enforced here instead:
+			# any change must come from a page on this site.
+			@cross_site {
+				not method GET HEAD OPTIONS
+				not header Origin https://{$SMITLINE_HOSTNAME}
+			}
+			respond @cross_site "Cross-site request refused" 403
+
+			# `smitline setup secrets --no-open` serves its one-time page at /setup/<token>.
+			# (The dashboard's own /setup and /setup.js are exact paths and fall through.)
+			@setup_page path /setup/*
+			reverse_proxy @setup_page 127.0.0.1:8096
+
+			# The dashboard answers only loopback Host names (DNS-rebinding protection), and
+			# accepts changes only with its loopback Origin.
+			reverse_proxy 127.0.0.1:8095 {
+				header_up Host 127.0.0.1:8095
+				header_up Origin http://127.0.0.1:8095
+				flush_interval -1
+			}
+		}
+	}
+}

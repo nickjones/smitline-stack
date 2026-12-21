@@ -1,0 +1,24 @@
+services:
+  smitline:
+    build: .
+    image: smitline-stack:0.3.20
+    container_name: smitline
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      # Reuse the volume from your current smitline container to keep settings, contacts and calls.
+      - smitline:/data
+    networks:
+      - proxy
+    # No published ports: HAProxy reaches smitline:8080 on the shared network, and
+    # Cloudflare reaches it through the tunnel started inside the container.
+    # No Docker socket: meetings are not used, and smitline gets no control of the host.
+
+volumes:
+  smitline:
+    external: true   # created by your earlier `docker run -v smitline:/data`; drop this line for a fresh one
+
+networks:
+  proxy:
+    external: true
+    name: proxy      # the Docker network your HAProxy container is on
